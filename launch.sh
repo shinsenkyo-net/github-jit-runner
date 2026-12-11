@@ -171,12 +171,60 @@ KARGS=()
 
 kc() { kubectl ${KARGS[@]+"${KARGS[@]}"} --request-timeout=20s "$@"; }
 
+# --- GitHub reads that may fail transiently ------------------------------------
+# GitHub answers with bursts of HTTP 502/504 and non-JSON bodies. A read whose
+# call failed or whose body is malformed returns 2 and is retried; any other
+# failure is a refusal (an approval check that said no) and returns at once.
+# Retries back off from GITHUB_JIT_RETRY_DELAY seconds (default 2), doubling up
+# to 30 s, at most GH_TRIES calls and never past the deadline. Nothing is ever
+# approved from a failed read: the caller gets an error when retries run out.
+GH_TRIES=6
+GH_DELAY=${GITHUB_JIT_RETRY_DELAY:-2}
+[[ $GH_DELAY =~ ^[0-9]+$ ]] || die "GITHUB_JIT_RETRY_DELAY must be whole seconds"
+ERRF=$(mktemp)
+trap 'rm -f "$ERRF"' EXIT
+reason() { tr -s '\n\r\t' '   ' <"$ERRF" | cut -c1-300; }
+malformed() { # what body
+  printf '%s: malformed response: %s\n' "$1" "$(printf '%s' "$2" | tr -s '\n\r\t' '   ' | cut -c1-120)" >&2
+}
+
+gh_retry() { # what function [args...]: prints the function's output
+  local what=$1 out code try=1 delay=$GH_DELAY
+  shift
+  while :; do
+    code=0
+    out=$("$@" 2>"$ERRF") || code=$?
+    if ((code == 0)); then
+      ((try == 1)) || echo "launch: $what: GitHub recovered after $((try - 1)) failed calls" >&2
+      printf '%s\n' "$out"
+      return 0
+    fi
+    if ((code != 2)); then
+      cat "$ERRF" >&2
+      return 1
+    fi
+    if ((try >= GH_TRIES)) || { [[ -n ${DEADLINE:-} ]] && ((SECONDS + delay >= DEADLINE)); }; then
+      echo "launch: $what: GitHub still failing after $try calls: $(reason)" >&2
+      return 2
+    fi
+    echo "launch: $what: GitHub call failed ($try/$GH_TRIES), retrying in ${delay}s: $(reason)" >&2
+    sleep "$delay"
+    try=$((try + 1))
+    delay=$((delay * 2 > 30 ? 30 : delay * 2))
+  done
+}
+
 # Approval check for the run; repeated while waiting and before registration.
-# Prints {run_attempt, status, conclusion}.
+# Prints {run_attempt, status, conclusion}. Returns 1 on a refusal, 2 when GitHub
+# could not be asked (failed call, malformed body). Use through gh_retry.
 approve() {
   local repo run
-  repo=$(gh api "repos/$REPO") || return 1
-  run=$(gh api "repos/$REPO/actions/runs/$RUN_ID") || return 1
+  repo=$(gh api "repos/$REPO") || return 2
+  jq -e 'type == "object" and (.visibility | type == "string")' <<<"$repo" >/dev/null 2>&1 ||
+    { malformed repository "$repo"; return 2; }
+  run=$(gh api "repos/$REPO/actions/runs/$RUN_ID") || return 2
+  jq -e --argjson id "$RUN_ID" 'type == "object" and .id == $id' <<<"$run" >/dev/null 2>&1 ||
+    { malformed run "$run"; return 2; }
   jq -n --argjson repo "$repo" --argjson run "$run" --argjson policy "$POLICY" \
         --arg name "$REPO" --arg sha "$SHA" '
     if $repo.visibility != "private" and ($policy.public // false) != true
@@ -193,20 +241,40 @@ approve() {
           then error("workflow is not in the reviewed allowlist")
         else . end
       | $run | {run_attempt, status, conclusion}
-    end'
+    end' || return 1
 }
 
 # The run must still be the approved, unfinished attempt.
 still_approved() {
   local cur
-  cur=$(approve) || die "approval check failed"
+  cur=$(gh_retry "approval check" approve) || die "approval check failed"
   [[ $(jq -r .run_attempt <<<"$cur") == "$ATTEMPT" && $(jq -r .status <<<"$cur") != completed ]] ||
     die "run completed or approval changed while waiting for $NODE"
 }
 
-runner_ids_with_label() { # label
+runner_ids_with_label() { # label; returns 2 if GitHub could not be asked
   gh api --paginate "repos/$REPO/actions/runners?per_page=100" \
-    --jq ".runners[] | select(any(.labels[]; .name == \"$1\")) | .id"
+    --jq ".runners[] | select(any(.labels[]; .name == \"$1\")) | .id" || return 2
+}
+
+# What the run's jobs need from us now: run, done, failed, unsupported, hosted or
+# wait. Returns 2 if GitHub could not be asked.
+job_verdict() {
+  local jobs
+  jobs=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100") || return 2
+  jq -e '.jobs | type == "array"' <<<"$jobs" >/dev/null 2>&1 || { malformed jobs "$jobs"; return 2; }
+  jq -r --arg label "$LABEL" --argjson sup "$SUPPORTED" '
+      [.jobs[] | select(.labels | index($label))] as $ours
+      | [.jobs[] | select(.status == "queued")] as $queued
+      | ($queued | map(select(.labels | index($label)))) as $mine
+      | if ($mine | length) > 0 then
+          if ($mine | all((.labels - $sup) | length == 0)) then "run" else "unsupported" end
+        elif ($ours | length) > 0 and ($ours | all(.status == "completed")) then
+          if ($ours | all(.conclusion == "success" or .conclusion == "skipped")) then "done" else "failed" end
+        elif ($queued | length) > 0 and ($queued | all((.labels | index("self-hosted")) == null))
+             and ($ours | length) == 0
+          then "hosted"
+        else "wait" end' <<<"$jobs" 2>/dev/null || { malformed jobs "$jobs"; return 2; }
 }
 
 remove_runner() { # id; JIT normally unregisters itself
@@ -255,6 +323,7 @@ cleanup_job() {
 on_exit() {
   local code=$?
   trap - EXIT
+  rm -f "$ERRF"
   [[ -z $ATTACH_PID ]] || kill "$ATTACH_PID" 2>/dev/null || true
   [[ -z $JOB_UID && -z $RUNNER_ID ]] || cleanup_job || true
   if [[ -n $LOCK_UID ]]; then
@@ -323,7 +392,7 @@ execute_job() {
 
 # --- preflight -----------------------------------------------------------------
 
-INITIAL=$(approve) || die "run not approved"
+INITIAL=$(gh_retry "approval check" approve) || die "run not approved"
 [[ $(jq -r .status <<<"$INITIAL") != completed ]] || die "run already completed; rerun it in GitHub first"
 ATTEMPT=$(jq -r .run_attempt <<<"$INITIAL")
 LABEL="$PREFIX-$RUN_ID-$ATTEMPT"
@@ -351,7 +420,7 @@ LOCK_UID=$(kc create configmap "$LOCK" -n "$NS" \
 
 SUPPORTED=$(jq -cn --arg label "$LABEL" '["self-hosted", "Linux", "X64", $label]')
 while ((SECONDS < DEADLINE)); do
-  cur=$(approve) || die "approval check failed"
+  cur=$(gh_retry "approval check" approve) || die "approval check failed"
   [[ $(jq -r .run_attempt <<<"$cur") == "$ATTEMPT" ]] || die "run attempt changed; approve the new attempt explicitly"
   if [[ $(jq -r .status <<<"$cur") == completed ]]; then
     conclusion=$(jq -r .conclusion <<<"$cur")
@@ -359,24 +428,13 @@ while ((SECONDS < DEADLINE)); do
     [[ $conclusion == success ]]
     exit
   fi
-  verdict=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" |
-    jq -r --arg label "$LABEL" --argjson sup "$SUPPORTED" '
-      [.jobs[] | select(.labels | index($label))] as $ours
-      | [.jobs[] | select(.status == "queued")] as $queued
-      | ($queued | map(select(.labels | index($label)))) as $mine
-      | if ($mine | length) > 0 then
-          if ($mine | all((.labels - $sup) | length == 0)) then "run" else "unsupported" end
-        elif ($ours | length) > 0 and ($ours | all(.status == "completed")) then
-          if ($ours | all(.conclusion == "success" or .conclusion == "skipped")) then "done" else "failed" end
-        elif ($queued | length) > 0 and ($queued | all((.labels | index("self-hosted")) == null))
-             and ($ours | length) == 0
-          then "hosted"
-        else "wait" end')
+  verdict=$(gh_retry "job check" job_verdict) || die "job check failed"
   case $verdict in
     run)
       # Stale-runner check, not a cross-machine lock: never run two launchers
       # for the same run/attempt.
-      [[ -z $(runner_ids_with_label "$LABEL") ]] || die "a runner already advertises this attempt; inspect it"
+      stale=$(gh_retry "runner check" runner_ids_with_label "$LABEL") || die "runner check failed"
+      [[ -z $stale ]] || die "a runner already advertises this attempt; inspect it"
       execute_job ;;
     # Our jobs are finished; do not hold the executor while hosted jobs run.
     done) echo "Jobs for $LABEL completed: success"; exit 0 ;;

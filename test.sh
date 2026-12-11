@@ -64,7 +64,7 @@ repos:
     variants: {jit-macos-sdk: macos-sdk}
     workflows: [.github/workflows/release.yml]
 YAML
-jq -n --arg sha "$sha" '{event: "workflow_dispatch", head_branch: "main", path: ".github/workflows/release.yml",
+jq -n --arg sha "$sha" '{id: 1, event: "workflow_dispatch", head_branch: "main", path: ".github/workflows/release.yml",
   head_sha: $sha, run_attempt: 1, status: "queued", conclusion: null,
   head_repository: {full_name: "o/r"}}' >"$tmp/run.json"
 verdict() { # [label-prefix]: prints approved|refused
@@ -82,4 +82,5 @@ expect approved "$(verdict jit-macos-sdk)" "variant prefix"
 expect refused "$(verdict jit-other)" "prefix the repository does not map"
 echo "runs-on prefixes: label_prefix and mapped variants only"
 
+./test-launch.sh
 ./test-dispatch.sh

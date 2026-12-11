@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: bash -n launch.sh dispatch.sh test.sh test-dispatch.sh vm/entrypoint.sh vm/guest/jit-run
+      - run: bash -n launch.sh dispatch.sh test.sh test-launch.sh test-dispatch.sh vm/entrypoint.sh vm/guest/jit-run
       - run: ./test.sh   # jq and yq are preinstalled on ubuntu-24.04
 
   image:
