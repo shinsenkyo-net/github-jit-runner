@@ -81,3 +81,5 @@ expect approved "$(verdict)" "repository label_prefix"
 expect approved "$(verdict jit-macos-sdk)" "variant prefix"
 expect refused "$(verdict jit-other)" "prefix the repository does not map"
 echo "runs-on prefixes: label_prefix and mapped variants only"
+
+./test-dispatch.sh

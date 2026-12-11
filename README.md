@@ -10,13 +10,14 @@ pool, no inbound webhook and no privileged pod.
 | `launch.sh` | Operator-side launcher (bash, `gh`, `kubectl`, `jq`, `yq`): validates the run against an allowlist, creates one Job from a reviewed template, passes a single-job JIT registration over stdin, cleans up by UID. `launch.sh check` validates a template offline. |
 | `dispatch.sh` | Polls GitHub and runs `launch.sh` for each queued job that asks for the executor, one at a time. Runs in-cluster as a GitHub App (one-hour tokens, one repository each) with a service account limited to the runner namespace. |
 | `Dockerfile` | Dispatcher image: `dispatch.sh`, `launch.sh` and their tools. |
-| `test.sh` | Offline launcher checks. |
+| `test.sh` | Offline launcher checks; runs `test-dispatch.sh` (dispatcher run selection and poll error handling, fake `gh`). |
 | `examples/` | Executor profile, repository allowlist and a VM Job template. |
 
 ## How a run works
 
-1. `dispatch.sh` sees a queued job with the run's label (or the operator
-   picks a run and its full head SHA with `gh run list` and runs `launch.sh`).
+1. `dispatch.sh` sees a queued job with the run's label, whatever the run's own
+   status (GitHub can leave a run `pending` while its jobs are queued), or the operator
+   picks a run and its full head SHA with `gh run list` and runs `launch.sh`.
 2. `launch.sh` checks: repository allowlisted, run from the same repository
    (forks are refused), exact SHA, allowed workflow and event, branch/event
    rules for publishing workflows. It re-checks while waiting.
