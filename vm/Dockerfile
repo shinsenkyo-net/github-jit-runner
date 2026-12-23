@@ -16,8 +16,8 @@ ARG UBUNTU=ubuntu:24.04@sha256:224a1869083a311ef3f13648a154ba79832fbef6364d31493
 ARG VARIANT=base
 
 FROM ${UBUNTU} AS guest-base
-ARG RUNNER_VERSION=2.337.0
-ARG RUNNER_SHA256=70920811a4f8ad4328818682bca5c6469c1c942fab52448868071d0063816613
+ARG RUNNER_VERSION=2.339.1
+ARG RUNNER_SHA256=54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       linux-image-virtual initramfs-tools systemd systemd-sysv udev dbus \
